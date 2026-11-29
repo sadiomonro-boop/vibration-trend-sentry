@@ -114,7 +114,7 @@ def split_floor(ts, logs, vals):
         if gap >= GAP_MIN:
             cands.append((gap, k))
     cands.sort(reverse=True)
-    for _, k in cands:
+    for gap, k in cands:
         low_idx = order[:k]
         high_idx = order[k:]
         if vals[order[k - 1]] > FLOOR_EDGE_MAX:
@@ -126,9 +126,13 @@ def split_floor(ts, logs, vals):
         # not a floor. Absolute value gates are gone: dev-3 proves
         # baselines of 0.028 exist, and dev-7's active max (0.326) sits
         # 0.026 above the old 0.30 gate.
+        # F4 (S8): rescue only when the candidate gap is < log(5).
+        # A leading inactive floor block jumps 200x (q1); genuine dev
+        # steps max 4.2x (dev-6, log 1.43), p6a 4.0x, p6b 2.5x.
         t_low = sorted(ts[i] for i in low_idx)
         t_high = sorted(ts[i] for i in high_idx)
-        if (len(low_idx) >= 6 and t_low[-1] - t_low[0] >= 10.0
+        if (gap < math.log(5.0) and len(low_idx) >= 6
+                and t_low[-1] - t_low[0] >= 10.0
                 and t_low[-1] < t_high[0]):
             by_time = sorted(low_idx, key=lambda i: ts[i])
             half = len(by_time) // 2
@@ -177,8 +181,12 @@ def refine_onset(a_ts, a_logs, onset_i, base):
     the first window with >=12 readings and a >=15% SSE kink; a slow
     rise whose crossing delay exceeds 25 days has its kink outside the
     narrow window, so the narrow window alone can never see it. The
-    data anchor (y_b = w_y[best_b]) is kept: the fitted-line anchor was
-    deliberately not adopted (it could shift dev-1's exact onset).
+    anchor is the FITTED line's value at the split (F5/S7b): the
+    round-1 data anchor was reversed on new evidence — the line
+    anchor fixes rise-heavy-glitch and pulls p7 to 29.5 with no
+    measured downside (dev-1 is unchanged: refine is a no-op there).
+    When the line sits at/below baseline at the split, t_star is the
+    split time itself (no extrapolation).
     """
     tc = a_ts[onset_i]
     vals = [math.exp(x) for x in a_logs]
@@ -239,16 +247,21 @@ def refine_onset(a_ts, a_logs, onset_i, base):
         if slope_r <= slope_l:
             continue
         base_val = math.exp(base)
-        # Anchor on the smoothed data value at the split, not the fitted
-        # line's value there: with noisy data the line can sit below the
-        # baseline at the split even while the data is clearly above it.
-        y_b = w_y[best_b]
-        if slope_r <= 0 or y_b <= base_val:
+        # F5 (S7b): anchor on the FITTED line's value at the split,
+        # not the noisy smoothed data value there. If the line sits
+        # at/below baseline at the split, t_star is the split time
+        # itself (no extrapolation).
+        y_b = slope_r * w_t[best_b] + inter_r
+        if slope_r <= 0:
             continue
-        # Flat right segment = step: the line barely rises over the window.
-        if slope_r * (w_t[-1] - w_t[best_b]) < 0.3 * (y_b - base_val):
-            continue
-        t_star = w_t[best_b] - (y_b - base_val) / slope_r
+        if y_b <= base_val:
+            t_star = w_t[best_b]
+        else:
+            # Flat right segment = step: the line barely rises over
+            # the window.
+            if slope_r * (w_t[-1] - w_t[best_b]) < 0.3 * (y_b - base_val):
+                continue
+            t_star = w_t[best_b] - (y_b - base_val) / slope_r
         if not (tc - halfwin <= t_star <= tc):
             continue
         new_i = next((k for k in range(len(a_ts)) if a_ts[k] >= t_star),
@@ -333,23 +346,68 @@ def classify(ts, vs):
                 k += 1
         return runs
 
-    def earlier_regime_end(i, level):
-        """End index (inclusive) of a sustained smooth7 run within 0.10
+    def earlier_regime_end(i, level, tol=0.10, scan_filters=False):
+        """End index (inclusive) of a sustained smooth7 run within `tol`
         log of `level` that has >=4 readings before index i spanning
         >=2 days, or -1 if none. The >=4-readings-before-i rule is
         load-bearing: a genuine step's own plateau run starts at most
         1-2 readings before the scan fires, so it never counts; a real
-        earlier regime (p1a: 6-10 readings before i) always does."""
+        earlier regime (p1a: 6-10 readings before i) always does.
+
+        F1 (S9/S10, scan loop only — call with tol=0.05,
+        scan_filters=True; the rule-C tail exemption keeps tol 0.10
+        and no filters):
+        (a) separation — a run counts only if >=3 RAW readings
+        between its end and i sit below level-0.15. This kills the
+        self-match: a run that IS the onset (or merges with the
+        plateau past i) has no such readings between its end and i.
+        (b) decay exclusion — a run is a decaying restart transient,
+        not a regime, if the return to near-baseline (first raw
+        reading <= base+0.25*theta) takes >=3 readings AND smooth7
+        does not rise back above level-0.15 within 14 days after
+        reaching baseline. The re-rise clause is load-bearing: cycle
+        peaks decay gradually to troughs too, but the next cycle
+        peak rises back within days, so they still count as regimes.
+        """
         best_end = -1
         k = 0
         while k < i:
-            if abs(smooth7[k] - level) <= 0.10:
+            if abs(smooth7[k] - level) <= tol:
                 e = k + 1
-                while e < m and abs(smooth7[e] - level) <= 0.10:
+                while e < m and abs(smooth7[e] - level) <= tol:
                     e += 1
                 pre = min(e, i) - k
                 if pre >= 4 and a_ts[min(e, i) - 1] - a_ts[k] >= 2.0:
-                    if e - 1 > best_end:
+                    accept = True
+                    if scan_filters:
+                        # (a) separation: run must end before i with
+                        # >=3 raw readings below level-0.15 in between.
+                        if e > i:
+                            accept = False
+                        else:
+                            below = sum(
+                                1 for j in range(e, i)
+                                if a_logs[j] < level - 0.15)
+                            if below < 3:
+                                accept = False
+                        # (b) decay exclusion: slow return to baseline
+                        # with no re-rise within 14 days = transient.
+                        if accept:
+                            j = e
+                            while j < m and a_logs[j] > base + 0.25 * theta:
+                                j += 1
+                            if j < m and (j - e + 1) >= 3:
+                                t_base = a_ts[j]
+                                rerise = False
+                                q = j + 1
+                                while q < m and a_ts[q] <= t_base + 14.0:
+                                    if smooth7[q] > level - 0.15:
+                                        rerise = True
+                                        break
+                                    q += 1
+                                if not rerise:
+                                    accept = False
+                    if accept and e - 1 > best_end:
                         best_end = e - 1
                 k = e
             else:
@@ -416,7 +474,13 @@ def classify(ts, vs):
         plateau = median(post[-third:])
         target = 0.5 * (base + plateau)
         k = oi
-        while k > 0 and smooth[k - 1] >= target:
+        # F3: walk back only over readings whose RAW value is itself a
+        # departure (>= base+theta). The walk-back's purpose is a
+        # smeared step; readings below the departure threshold are
+        # noise, not the step (q3's pre-step patch must not pull the
+        # onset back).
+        while k > 0 and smooth[k - 1] >= target \
+                and a_logs[k - 1] >= base + theta:
             k -= 1
         if k == 0:
             return round(0.5 * (a_ts[oi - 1] + a_ts[oi]), 4)
@@ -516,7 +580,12 @@ def classify(ts, vs):
                     level = median([smooth7[k]
                                     for k in range(rr[0][0], rr[0][1])])
                 if level is not None:
-                    reg_end = earlier_regime_end(i, level)
+                    # F1(c): scan-loop tolerance tightened 0.10 -> 0.05
+                    # (kills dev-4's transient match: its in-band run
+                    # spans 1.25 d < 2 d at the tighter tolerance).
+                    # Tail exemption (tail_matches_regime) keeps 0.10.
+                    reg_end = earlier_regime_end(i, level, tol=0.05,
+                                                 scan_filters=True)
                     if reg_end >= 0:
                         i = max(reg_end + 1, i + 1)
                         continue
@@ -604,10 +673,27 @@ def classify(ts, vs):
                 return "sustained_rise", round(onset_time, 4)
         return "step_stable", round(onset_time, 4)
 
+    def refine_accepted(new_i):
+        """F2 validator: accept a refined onset only if the smoothed
+        series actually departs there — median(sm7 in [t_r, t_r+14 d])
+        minus median(sm7 in [t_r-14 d, t_r)) >= 0.03 log. Windows
+        with <2 readings accept by default (too sparse to judge).
+        Rejects refine runaways on steps (q3 ->44 scores 0.000,
+        dev-4 ->52.46 scores -0.009) while keeping genuine slow-rise
+        rescues (rise-slow ->31.59, p7 ->30)."""
+        t_r = a_ts[new_i]
+        before = [smooth7[k] for k in range(m)
+                  if t_r - 14.0 <= a_ts[k] < t_r]
+        after = [smooth7[k] for k in range(m)
+                 if t_r <= a_ts[k] <= t_r + 14.0]
+        if len(before) < 2 or len(after) < 2:
+            return True
+        return median(after) - median(before) >= 0.03
+
     label, onset_time = shape(onset_i)
     if label in ("sustained_rise", "step_stable") and post_n > 5:
         refined = refine_onset(a_ts, a_logs, onset_i, base)
-        if refined != onset_i:
+        if refined != onset_i and refine_accepted(refined):
             onset_i = refined
             label, onset_time = shape(refined)
             post_n = m - onset_i

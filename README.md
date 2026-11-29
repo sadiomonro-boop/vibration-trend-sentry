@@ -59,7 +59,7 @@ cycles and uneven sampling cannot dominate:
 | dev-1 | sustained_rise @ 42.0869 | sustained_rise @ 39.085 |
 | dev-2 | no_change | no_change |
 | dev-3 | insufficient_data | insufficient_data |
-| dev-4 | step_stable @ 74.088 | step_stable @ 72.965 |
+| dev-4 | step_stable @ 74.088 | step_stable @ 74.088 |
 | dev-5 | no_change | no_change |
 | dev-6 | step_stable @ 50.9925 | step_stable @ 50.9925 |
 | dev-7 | spike_recovery @ 38.9931 | spike_recovery @ 39.255 |
@@ -67,14 +67,18 @@ cycles and uneven sampling cannot dominate:
 
 - 20 synthetic stress cases (gaps, glitches, restart transients,
   daily/weekly cycles, heavy tails, inactive floor periods, rule A/B/C
-  edges) plus 5 hand-built rule edge cases: **18/20** pass (builder
-  baseline was 17/20; the fix also turned the heavy-noise no-change
-  case from a false step into a pass); the two misses are documented
-  hard cases in `BUILD-REPORT.json`.
+  edges) plus 5 hand-built rule edge cases: **19/20** pass; the only
+  miss is the documented quadratic-rise case (see known limits).
+  Round 3 also fixed the heavy-noise slow-rise case
+  (rise-heavy-glitch, 43.255 vs truth 45) that round 1 missed.
 - 9 critic probes (recurring levels, slow transient, ramp step, small
   spike, cycle + slow rise, low baselines, modest slow rise): **8/9**
   pass with exact onsets; the cycle + slow rise probe gets the label
   right but its onset 5.5 days late (see known limits).
+- 5 round-2 critic probes (leading floor block, transient-masked
+  spike, pre-step noise patch, dense spike + gap ×2): **5/5** pass
+  (q1 `no_change`, q2 `spike_recovery @ 38.5`, q3 `step_stable @ 72.5`,
+  q4 `spike_recovery @ 41.1667`, q4b `spike_recovery @ 38.5`).
 - Determinism: two runs produce byte-identical outputs.
 - Runtime: 0.42-0.72 s classify time on a 30,000-reading case
   (cap 1.2 s/case).
